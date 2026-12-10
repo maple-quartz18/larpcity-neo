@@ -1,0 +1,65 @@
+name: Windows PR validation
+on:
+  push:
+    branches: [ci/windows-pr-validation]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  msvc:
+    name: ${{ matrix.pr }} / ${{ matrix.flavor }}
+    runs-on: windows-2022
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pr: PR-98
+            revision: e3a4fb723ee15236a0f0706100ca61df2cf0084c
+            flavor: release
+          - pr: PR-98
+            revision: e3a4fb723ee15236a0f0706100ca61df2cf0084c
+            flavor: amd
+          - pr: PR-99
+            revision: 815fc88
+            flavor: release
+          - pr: PR-99
+            revision: 815fc88
+            flavor: amd
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: maple-quartz18/larpcity-neo
+          ref: ${{ matrix.revision }}
+          submodules: recursive
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: rustup toolchain install 1.98.1 --profile minimal
+      - name: Fetch AMD Rust source
+        if: matrix.flavor == 'amd'
+        shell: pwsh
+        run: git clone --depth 1 --branch v1.2.4-amd https://github.com/larpcity/larp ../larpcity-neo-build/amd-src
+      - name: Configure
+        shell: pwsh
+        run: |
+          if ('${{ matrix.flavor }}' -eq 'amd') {
+            cmake --preset msvc-release -B ../larpcity-neo-build/msvc-validation -DLARP_RUST_SRC=amd
+          } else {
+            cmake --preset msvc-release -B ../larpcity-neo-build/msvc-validation
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Fetch Rust dependencies
+        shell: pwsh
+        run: |
+          $suffix = if ('${{ matrix.flavor }}' -eq 'amd') { 'amd' } else { 'rel' }
+          cargo +1.98.1 fetch --manifest-path "../larpcity-neo-build/ffi-manifest-$suffix/Cargo.toml"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build all targets
+        shell: pwsh
+        run: cmake --build ../larpcity-neo-build/msvc-validation --parallel 2
+      - name: Run complete CTest suite
+        shell: pwsh
+        run: ctest --test-dir ../larpcity-neo-build/msvc-validation --output-on-failure --no-tests=error
