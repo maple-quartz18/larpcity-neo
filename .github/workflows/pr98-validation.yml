@@ -1,0 +1,54 @@
+name: PR 98 MSVC and clang-cl validation
+on:
+  push:
+    branches: [ci/pr98-compile-validation]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [msvc, clang-cl]
+        flavor: [release, amd]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - if: matrix.flavor == 'amd'
+        uses: actions/checkout@v4
+        with:
+          repository: larpcity/larp
+          ref: 15c6efcd5f4e744d5ab141621c1b271f61fc87eb
+          path: amd-src
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+          targets: x86_64-pc-windows-msvc
+      - if: matrix.compiler == 'clang-cl'
+        shell: pwsh
+        run: |
+          choco install llvm --no-progress --yes
+          Add-Content $env:GITHUB_PATH 'C:\Program Files\LLVM\bin'
+      - shell: pwsh
+        run: |
+          $build = Join-Path $env:RUNNER_TEMP "neo-pr98-${{ matrix.compiler }}-${{ matrix.flavor }}"
+          $compiler = if ('${{ matrix.compiler }}' -eq 'clang-cl') { 'clang-cl' } else { 'cl' }
+          $sourceArgs = @()
+          if ('${{ matrix.flavor }}' -eq 'amd') {
+            $sourceArgs += "-DLARP_RUST_SRC=amd"
+            $sourceArgs += "-DLARP_RUST_AMD_DIR=$env:GITHUB_WORKSPACE\amd-src"
+          }
+          cmake -S . -B $build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=$compiler -DCMAKE_CXX_COMPILER=$compiler -DLARP_TESTS=ON -DLARP_RUST_GPU=ON @sourceArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $suffix = if ('${{ matrix.flavor }}' -eq 'amd') { 'amd' } else { 'rel' }
+          cargo +1.98.1 fetch --manifest-path "$env:RUNNER_TEMP\ffi-manifest-$suffix\Cargo.toml"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build $build --target larp larp_unit --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir $build -R '^larp_unit$' --output-on-failure --no-tests=error
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
