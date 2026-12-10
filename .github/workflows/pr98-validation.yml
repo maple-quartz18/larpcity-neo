@@ -43,7 +43,7 @@ jobs:
             $sourceArgs += "-DLARP_RUST_SRC=amd"
             $sourceArgs += "-DLARP_RUST_AMD_DIR=$env:GITHUB_WORKSPACE\amd-src"
           }
-          cmake -S . -B $build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=$compiler -DCMAKE_CXX_COMPILER=$compiler -DLARP_TESTS=ON -DLARP_RUST_GPU=ON @sourceArgs
+          cmake -S . -B $build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_C_COMPILER=$compiler" "-DCMAKE_CXX_COMPILER=$compiler" -DLARP_TESTS=ON -DLARP_RUST_GPU=ON @sourceArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $suffix = if ('${{ matrix.flavor }}' -eq 'amd') { 'amd' } else { 'rel' }
           cargo +1.98.1 fetch --manifest-path "$env:RUNNER_TEMP\ffi-manifest-$suffix\Cargo.toml"
