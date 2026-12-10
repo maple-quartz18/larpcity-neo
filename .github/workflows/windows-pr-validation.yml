@@ -21,10 +21,10 @@ jobs:
             revision: e3a4fb723ee15236a0f0706100ca61df2cf0084c
             flavor: amd
           - pr: PR-99
-            revision: 815fc88
+            revision: 815fc880889c3625f16fe4871315cd4395fde918
             flavor: release
           - pr: PR-99
-            revision: 815fc88
+            revision: 815fc880889c3625f16fe4871315cd4395fde918
             flavor: amd
     steps:
       - uses: actions/checkout@v4
