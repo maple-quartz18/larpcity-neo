@@ -1,0 +1,28 @@
+name: PR 99 explicit Zen 5 build
+on:
+  push:
+    branches: [ci/99-explicit-zen5]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - shell: cmd
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal || exit /b 1
+          git clone --depth 1 --branch v1.2.4-amd https://github.com/larpcity/larp ../larpcity-neo-build/amd-src || exit /b 1
+          cmake --preset msvc-release -DLARP_RUST_SRC=amd -DLARP_RUST_TARGET_CPU=znver5 -DLARP_WARNINGS_AS_ERRORS=OFF || exit /b 1
+          cargo +1.98.1 fetch --manifest-path ../larpcity-neo-build/ffi-manifest-amd/Cargo.toml || exit /b 1
+          cmake --build --preset msvc-release --target larp --parallel 2 || exit /b 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neo-pr99-amd-znver5
+          path: ../larpcity-neo-build/msvc-release/larp.exe
+          if-no-files-found: error
