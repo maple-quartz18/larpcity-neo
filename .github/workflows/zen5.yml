@@ -28,7 +28,7 @@ jobs:
           $build = Join-Path $env:RUNNER_TEMP 'neo-msvc-amd'
           cmake --preset msvc-release -B $build -DLARP_RUST_SRC=amd -DLARP_RUST_AMD_DIR="$env:GITHUB_WORKSPACE\amd-src" -DLARP_RUST_TARGET_CPU=znver5 -DLARP_WARNINGS_AS_ERRORS=OFF
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +1.98.1 fetch --manifest-path "$build\ffi-manifest-amd\Cargo.toml"
+          cargo +1.98.1 fetch --manifest-path "$env:RUNNER_TEMP\ffi-manifest-amd\Cargo.toml"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build $build --target larp --parallel 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
