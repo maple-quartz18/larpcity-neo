@@ -1,0 +1,39 @@
+name: Compare planes output on one Windows runner
+on:
+  push:
+    branches: [ci/planes-same-runner]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP planes
+          mkdir $out
+          foreach ($rev in @('30c1118c68bac3ea1098d90133b48921502e7e76','e3a4fb723ee15236a0f0706100ca61df2cf0084c','815fc880889c3625f16fe4871315cd4395fde918')) {
+            git checkout --detach $rev
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            cmake --preset msvc-release -B ../planes-build -DLARP_RUST_GPU=OFF -DLARP_TESTS=ON
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            cmake --build ../planes-build --target refdiff --parallel 3
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            ctest --test-dir ../planes-build -R '^refdiff_gpu_planes$' --no-tests=error --output-on-failure
+            Copy-Item ../planes-build/gpu_planes_out.txt "$out/$rev.txt"
+            git diff --no-index --ignore-space-at-eol --unified=0 tests/unit/gpu_planes_golden.txt "$out/$rev.txt" > "$out/$rev.diff"
+            Get-Content "$out/$rev.diff" -TotalCount 10
+          }
+          Get-FileHash "$out/*.txt"
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: planes-results
+          path: ${{ runner.temp }}/planes
