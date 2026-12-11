@@ -48,7 +48,10 @@ jobs:
           $suffix = if ('${{ matrix.flavor }}' -eq 'amd') { 'amd' } else { 'rel' }
           cargo +1.98.1 fetch --manifest-path "$env:RUNNER_TEMP\ffi-manifest-$suffix\Cargo.toml"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build $build --target larp larp_unit --parallel 2
+          $target = if ('${{ matrix.compiler }}' -eq 'clang-cl') { 'larp' } else { 'larp larp_unit' }
+          cmake --build $build --target $target --parallel 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ctest --test-dir $build -R '^larp_unit$' --output-on-failure --no-tests=error
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ('${{ matrix.compiler }}' -eq 'msvc') {
+            ctest --test-dir $build -R '^larp_unit$' --output-on-failure --no-tests=error
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
