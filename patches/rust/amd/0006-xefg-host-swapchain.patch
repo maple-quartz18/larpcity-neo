@@ -1,0 +1,78 @@
+Purpose: Connect XeSS Frame Generation to Neo's host swapchain, copy-list tagging and Present hooks.
+Roadmap: VODKA XeSS migration; XeFG swapchain milestone.
+Switch: LARP_XESS_FG (off by default).
+Quality: No change while XeFG is off; XeLL/XeSS owns pacing only when explicitly selected.
+Cache: FULL; changes GPU host source.
+Measured: Builds pending; runtime swapchain validation pending.
+Applies-to: LARP v1.2.4-amd 15c6efcd.
+Upstream: Adapted from skuza-oss/vodka f6e2b6cf5bf205d4faff399dcabe99beae51ea46.
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 7dbfe5b..c92de4d 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -14898,7 +14898,8 @@ impl Host {
+         // Streamline's frame generation (`crate::slfg`): the swap chain is
+         // its own and generates at our present; larp's own stays out.
+         let streamline = crate::slfg::live();
+-        if !streamline
++        let xefg = crate::xefg::presents();
++        if !streamline && !xefg
+             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+         {
+             p.meter.frame(p.hwnd);
+@@ -14955,6 +14956,11 @@ impl Host {
+                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                 list.CopyResource(&back, texture);
+             }
++            if xefg {
++                if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
++                    copy.hold(Box::new(inputs));
++                }
++            }
+             if drawn {
+                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                 if !whole {
+@@ -15015,7 +15021,9 @@ impl Host {
+                 if streamline {
+                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                 }
++                if xefg { crate::xefg::before_present(); }
+                 presented(p.swap_chain.Present(0, present_flags()));
++                if xefg { crate::xefg::after_present(); }
+                 if streamline {
+                     crate::slfg::after_present();
+                 }
+@@ -15101,12 +15109,19 @@ impl Host {
+                 Flags: swap_chain_flags().0 as u32,
+                 ..Default::default()
+             };
+-            // With Streamline's frame generation: through its factory proxy
+-            // and on its queue proxy, so the swap chain is its proxy.
+-            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
+-                proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
+-            });
+-            let swap_chain = match proxied {
++            // XeSS FG owns a proxy swapchain and XeLL pacing when requested;
++            // otherwise Streamline may proxy the factory/queue.
++            let xefg_chain = if crate::xefg::on() {
++                crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
++            } else { None };
++            let proxied = if xefg_chain.is_none() {
++                crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
++                    proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
++                })
++            } else { None };
++            let swap_chain = match xefg_chain {
++                Some(swap_chain) => swap_chain,
++                None => match proxied {
+                 Some(Ok(swap_chain)) => {
+                     crate::slfg::swap_chain_made(true, None);
+                     swap_chain
+@@ -15120,6 +15135,7 @@ impl Host {
+                 None => factory
+                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                     .cast::<IDXGISwapChain3>()?,
++                },
+             };
+             crate::hdr::apply_swap_chain(&swap_chain, format);
+             // DXGI's own Alt+Enter puts the swap chain into its full-screen

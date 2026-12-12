@@ -53,7 +53,11 @@ constexpr Choice OFF_ON[] = {c("off", 0.0), c("on", 1.0)};
 #else
 constexpr auto& FRAME_RATE_CAPS = FRAME_RATES;
 #endif
-constexpr Choice UPSCALERS[] = {c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0)};
+constexpr Choice UPSCALERS[] = {c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0),
+#if defined(LARP_FLAVOR_AMD)
+    c("xess", 4.0),
+#endif
+};
 constexpr Choice UPSCALER_MODES[] = {
     c("native", 1.0),
     c("ultra quality", 0.77),
@@ -77,7 +81,11 @@ constexpr Choice SHARPENINGS[] = {
 };
 constexpr Choice FRAME_GENERATIONS[] = {c("off", 0.0), c("2x", 1.0), c("3x", 2.0),
                                         c("4x", 3.0),  c("5x", 4.0), c("6x", 5.0)};
-constexpr Choice FRAME_GENERATORS[] = {c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)};
+constexpr Choice FRAME_GENERATORS[] = {c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0),
+#if defined(LARP_FLAVOR_AMD)
+    c("xess", 5.0),
+#endif
+};
 constexpr Choice REFLEX_MODES[] = {c("off", 0.0), c("on", 1.0), c("boost", 2.0)};
 constexpr Choice TEXTURE_DETAILS[] = {c("full", 0.0), c("1 level down", 1.0),
                                       c("2 levels down", 2.0)};

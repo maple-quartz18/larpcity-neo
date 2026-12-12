@@ -1,0 +1,20 @@
+Purpose: Allow Neo to select XeSS frame generation without changing existing generator IDs.
+Roadmap: VODKA XeSS migration; XeFG selection milestone.
+Switch: frame_generator=xess / LARP_XESS_FG; off by default.
+Quality: No change unless XeSS is selected.
+Cache: none.
+Measured: Selection mapping pending runtime test.
+Applies-to: LARP v1.2.4-amd 15c6efcd.
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 1dcfe40..7fe1d51 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -266,7 +266,7 @@ pub fn ask(count: u32) -> u32 {
+ pub fn ask_generator(which: Option<u32>) {
+     ASKED_GENERATOR.store(
+         match which {
+-            Some(n @ (1..=4)) => n,
++            Some(n @ (1..=5)) => n,
+             _ => 0,
+         },
+         Relaxed,

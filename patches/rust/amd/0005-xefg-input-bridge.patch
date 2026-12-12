@@ -1,0 +1,78 @@
+Purpose: Bridge Neo's submitted upscaler inputs to the XeSS frame-generation swapchain module.
+Roadmap: VODKA XeSS migration; XeFG input bridge.
+Switch: LARP_XESS_FG (off by default).
+Quality: No change while XeFG is off; preserves depth/MV resource lifetime for the proxy swapchain.
+Cache: FULL; changes GPU-layer frame-generation source.
+Measured: Interface bridge added; host swapchain runtime validation pending.
+Applies-to: LARP v1.2.4-amd 15c6efcd.
+Upstream: Adapted from skuza-oss/vodka f6e2b6cf5bf205d4faff399dcabe99beae51ea46.
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 1dcfe40..355e506 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -107,6 +107,7 @@ const MOST_GENERATED: u32 = 5;
+ 
+ /// The state our input copies are in between the lists that use them.
+ const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++pub(crate) const XEFG_INPUT_STATE: D3D12_RESOURCE_STATES = INPUT_REST;
+ 
+ /// The state our pictures (the kept frame and the generated ones) are in
+ /// between the lists that use them: the two they are shown from, a copy
+@@ -273,6 +274,13 @@ pub fn ask_generator(which: Option<u32>) {
+     );
+ }
+ 
++/// Multiplier requested for XeSS FG (`frame_generator = xess`, id 5).
++pub(crate) fn asked_xess_multiplier() -> u32 {
++    if ASKED_GENERATOR.load(Relaxed) != 5 { return 0; }
++    let generated = ASKED.load(Relaxed);
++    if generated > 0 { generated.min(3) + 1 } else { 0 }
++}
++
+ /// For the settings menu: how frame generation stands against what was
+ /// asked for, and which generator generates; empty while none is asked for.
+ pub fn status() -> String {
+@@ -743,6 +751,43 @@ fn available_ditto() -> Result<u32, String> {
+     Ok(FSR_MOST)
+ }
+ 
++/// What XeSS frame generation ([`crate::xefg`]) takes of the frame the title presents next.
++pub(crate) struct XefgInputs {
++    pub(crate) depth: ID3D12Resource,
++    pub(crate) vectors: ID3D12Resource,
++    pub(crate) vectors_size: [u32; 2],
++    pub(crate) vectors_scale: [f32; 2],
++    pub(crate) jitter: [f32; 2],
++    pub(crate) reset: bool,
++    pub(crate) depth_inverted: bool,
++    pub(crate) vectors_jittered: bool,
++    pub(crate) vectors_at_output: bool,
++    pub(crate) camera: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
++}
++
++/// The inputs of the last frame submitted, taken. Our copies rest in [`INPUT_REST`] between lists.
++pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
++    let i = held(&SUBMITTED).take()?;
++    let camera = i
++        .camera
++        .as_ref()
++        .and_then(|c| View::of(c, &i))
++        .map(|v| (single(&v.from_world), single(&v.to_clip)));
++    Some(XefgInputs {
++        depth: i.copies.depth.clone(),
++        vectors: i.copies.vectors.clone(),
++        vectors_size: i.vectors_size,
++        vectors_scale: i.vectors_scale,
++        jitter: i.jitter,
++        reset: i.reset,
++        depth_inverted: i.depth_inverted,
++        vectors_jittered: i.vectors_jittered,
++        vectors_at_output: i.vectors_at_output,
++        camera,
++    })
++}
++
++
+ /// What the layer's answer to the title's upscaler dispatch (DLSS's or
+ /// FSR's) knows of the frame.
+ pub(crate) struct Dispatched {

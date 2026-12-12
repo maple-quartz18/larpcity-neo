@@ -984,6 +984,8 @@ pub unsafe extern "C" fn larp_rs_upscaler_prepare(which: u32, ok: *mut bool, buf
         1 => larp_gpu::fsr::prepare(larp_gpu::ffx::Library::Amd),
         2 => larp_gpu::ffx::prepare(larp_gpu::ffx::Library::Amd),
         3 => larp_gpu::fsr::prepare(larp_gpu::ffx::Library::Ditto),
+        #[cfg(feature = "amd-src")]
+        4 => larp_gpu::xess::prepare(),
         _ => Err("no such upscaler".to_owned()),
     };
     if !ok.is_null() {

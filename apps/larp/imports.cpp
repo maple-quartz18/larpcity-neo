@@ -128,7 +128,11 @@ struct Upscaler {
   u32 prepare;
   std::string_view name;
 };
-constexpr Upscaler kUpscalers[] = {{1, 0, "DLSS"}, {2, 1, "FSR"}, {3, 3, "DittoSR"}};
+constexpr Upscaler kUpscalers[] = {{1, 0, "DLSS"}, {2, 1, "FSR"}, {3, 3, "DittoSR"},
+#if defined(LARP_FLAVOR_AMD)
+    {4, 4, "XeSS"},
+#endif
+};
 
 #endif  // LARP_RUST_GPU
 

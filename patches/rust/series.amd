@@ -19,3 +19,9 @@ common/0008-table-list-records-3844.patch
 # Neo own (Test 3.1): the blob writer and the warm manifest.
 common/0005-blob-writer-keeps-up.patch
 common/0006-manifest-runtime-vars.patch
+amd/0003-xess-sr-module.patch
+amd/0004-xefg-module.patch
+amd/0005-xefg-input-bridge.patch
+amd/0006-xefg-host-swapchain.patch
+amd/0007-xefg-generator-selection.patch
+amd/0008-xefg-copy-inputs.patch
