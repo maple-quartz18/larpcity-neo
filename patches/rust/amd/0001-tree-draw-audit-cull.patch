@@ -1,0 +1,178 @@
+Purpose: Provide an opt-in per-pipeline graphics draw audit and exact-signature cull so Neo can identify and validate tree draw-cell candidates; leave unknown graphics pipelines untouched.
+Roadmap: none: experimental draw-cell investigation, validate candidate signatures in matched scenes before using the cull switch.
+Switch: LARP_NEO_TREE_DRAW_AUDIT=1 enables audit; LARP_NEO_TREE_DRAW_CULL=1 enables cull for exact signatures in LARP_NEO_TREE_DRAW_CULL_HASHES; both default off.
+Quality: Audit leaves rendering unchanged. Culling a selected graphics pipeline intentionally removes that pipeline's draws; an incorrectly classified signature can remove other geometry. No signatures are selected by default.
+Cache: none.
+Measured: Local MSVC-compatible build pending and no in-game signatures have yet been classified; the audit aggregates draw calls and submitted vertex/index count every five seconds.
+Applies-to: AMD Rust GPU source 15c6efcd5f4e744d5ab141621c1b271f61fc87eb, after series.amd existing patches.
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 7fb57f8..6796532 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -10,6 +10,123 @@
+ 
+ use std::sync::atomic::{AtomicU64, Ordering};
+ 
++use std::cell::RefCell;
++use std::collections::{HashMap, HashSet};
++use std::sync::OnceLock;
++use std::time::{Duration, Instant};
++
++static TREE_DRAW_AUDIT: OnceLock<bool> = OnceLock::new();
++static TREE_DRAW_CULL: OnceLock<bool> = OnceLock::new();
++
++struct TreeDrawSample {
++    pipeline: String,
++    stages: String,
++    kind: &'static str,
++    calls: u64,
++    count_sum: u64,
++    instances_sum: u64,
++    culled: u64,
++}
++struct TreeDrawPolicy {
++    audit: bool,
++    hashes: HashSet<String>,
++}
++impl TreeDrawPolicy {
++    fn load() -> Self {
++        let audit = crate::neo::opt_in(&TREE_DRAW_AUDIT, "LARP_NEO_TREE_DRAW_AUDIT", "tree draw audit");
++        let cull = crate::neo::opt_in(&TREE_DRAW_CULL, "LARP_NEO_TREE_DRAW_CULL", "tree pipeline culling");
++        let hashes = parse_tree_draw_hashes(&std::env::var("LARP_NEO_TREE_DRAW_CULL_HASHES").unwrap_or_default());
++        if cull && hashes.is_empty() {
++            tracing::warn!("tree pipeline culling is on but LARP_NEO_TREE_DRAW_CULL_HASHES is empty; no draws will be skipped");
++        }
++        Self { audit, hashes }
++    }
++}
++fn tree_draw_policy() -> &'static TreeDrawPolicy {
++    static POLICY: OnceLock<TreeDrawPolicy> = OnceLock::new();
++    POLICY.get_or_init(TreeDrawPolicy::load)
++}
++fn parse_tree_draw_hashes(value: &str) -> HashSet<String> {
++    value.split(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace())
++        .filter(|s| !s.is_empty())
++        .map(str::to_ascii_lowercase)
++        .collect()
++}
++fn tree_signature(name: &str, state: &str, mesh: bool) -> String {
++    // FNV-1a 64-bit over the pipeline's stage/hash name and graphics state.
++    let mut hash = 0xcbf29ce484222325u64;
++    for byte in name.bytes().chain([0xff]).chain(state.bytes()).chain([0xff]).chain([u8::from(mesh)]) {
++        hash ^= u64::from(byte);
++        hash = hash.wrapping_mul(0x100000001b3);
++    }
++    format!("{hash:016x}")
++}
++thread_local! {
++    // Per recording thread: no shared lock or heap work when auditing off.
++    static TREE_DRAW_SAMPLES: RefCell<(Instant, HashMap<String, TreeDrawSample>)> =
++        RefCell::new((Instant::now(), HashMap::new()));
++}
++fn tree_draw_inspect(p: &HostPipeline, kind: &'static str, count: u32, instances: u32) -> bool {
++    if p.compute { return false; }
++    let policy = tree_draw_policy();
++    if !policy.audit && policy.hashes.is_empty() { return false; }
++    let signature = tree_signature(&p.name, &p.state, p.mesh);
++    let culled = policy.hashes.contains(&signature);
++    if policy.audit || culled {
++        let stages = p.stages.iter().map(|s| format!("{}:{}", s.shader.stage, s.shader.hash)).collect::<Vec<_>>().join(",");
++        TREE_DRAW_SAMPLES.with(|cell| {
++            let mut state = cell.borrow_mut();
++            let (last, samples) = &mut *state;
++            let row = samples.entry(signature.clone()).or_insert_with(|| TreeDrawSample {
++                pipeline: p.name.clone(), stages, kind, calls: 0, count_sum: 0, instances_sum: 0, culled: 0,
++            });
++            row.calls += 1;
++            row.count_sum += u64::from(count);
++            row.instances_sum += u64::from(instances);
++            row.culled += u64::from(culled);
++            if last.elapsed() >= Duration::from_secs(5) {
++                for (sig, sample) in samples.iter() {
++                    tracing::info!(signature=%sig, kind=sample.kind, calls=sample.calls,
++                        count_sum=sample.count_sum, instances_sum=sample.instances_sum, culled=sample.culled,
++                        stages=%sample.stages, pipeline=%sample.pipeline,
++                        "tree draw audit interval");
++                }
++                samples.clear();
++                *last = Instant::now();
++            }
++        });
++    }
++    culled
++}
++
++#[cfg(test)]
++mod tree_draw_policy_tests {
++    use super::{parse_tree_draw_hashes, tree_signature};
++    #[test]
++    fn cull_list_is_exact_and_case_insensitive() {
++        let hashes = parse_tree_draw_hashes(" ABCDEF0123456789, 1234567890ABCDEF\n");
++        assert!(hashes.contains("abcdef0123456789"));
++        assert!(hashes.contains("1234567890abcdef"));
++        assert!(!hashes.contains("abcdef0123456780"));
++    }
++    #[test]
++    fn unknown_signature_never_matches_and_list_is_case_insensitive() {
++        let hashes = parse_tree_draw_hashes(" ABCDEF0123456789, 1234567890ABCDEF
++");
++        assert!(hashes.contains("abcdef0123456789"));
++        assert!(hashes.contains("1234567890abcdef"));
++        assert!(!hashes.contains("abcdef0123456780"));
++    }
++    #[test]
++    fn signature_is_stable_and_distinguishes_pipeline_state() {
++        let a = tree_signature("[vertex abc, pixel def]", "depth/write", false);
++        assert_eq!(a, tree_signature("[vertex abc, pixel def]", "depth/write", false));
++        assert_ne!(a, tree_signature("[vertex abc, pixel def]", "depth/read", false));
++        assert_ne!(a, tree_signature("[vertex abc, pixel def]", "depth/write", true));
++    }
++}
++
++
+ use larp_shader::{ResourceType, RootType, UsedResource};
+ 
+ use crate::askwhy::{Ask, Who};
+@@ -6450,6 +6567,15 @@ impl State {
+             self.before_shown_target(list, vertices == 3 && instances == 1);
+         }
+         let ready = self.prepare(list, false);
++        if ready {
++            if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
++                if tree_draw_inspect(p, "draw", vertices, instances) {
++                    DROPPED.fetch_add(1, Ordering::Relaxed);
++                    self.queried(list, false);
++                    return;
++                }
++            }
++        }
+         // A pipeline with the rectangle geometry stage draws the title's
+         // vertices as they are; any other gets its rectangles expanded.
+         let rects = self.topology == RECTANGLES && !self.completes_rects();
+@@ -6748,6 +6874,13 @@ impl State {
+         }
+         let ran = !lost && self.prepare(list, true);
+         if ran {
++            if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
++                if tree_draw_inspect(p, "indexed", indices, instances) {
++                    DROPPED.fetch_add(1, Ordering::Relaxed);
++                    self.queried(list, false);
++                    return;
++                }
++            }
+             #[cfg(feature = "diagnostics")]
+             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+             #[cfg(not(feature = "diagnostics"))]
+@@ -6956,6 +7089,12 @@ impl State {
+             why("prepare failed");
+             return false;
+         }
++        if kind != DISPATCH && tree_draw_inspect(p, "indirect", stride, max) {
++            DROPPED.fetch_add(1, Ordering::Relaxed);
++            #[cfg(feature = "diagnostics")]
++            crate::pipeline::note_drop(self.pipeline as This);
++            return true;
++        }
+         #[cfg(feature = "diagnostics")]
+         list.note_op(|| {
+             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)

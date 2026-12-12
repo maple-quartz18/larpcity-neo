@@ -1,0 +1,255 @@
+Purpose: Add opt-in tree draw audit/cull and shadow pass audit to the AMD Rust GPU layer; allow the tree culler to use VODKA's foliage shader-stage classifications as well as exact Neo pipeline signatures.
+Roadmap: none: continue foliage and shadow pass research from runtime evidence.
+Switch: LARP_NEO_TREE_DRAW_AUDIT / LARP_NEO_TREE_DRAW_CULL / LARP_NEO_TREE_DRAW_CULL_SHADER_HASHES and LARP_NEO_SHADOW_PASS_AUDIT / LARP_NEO_SHADOW_PASS_CULL; all culling defaults off.
+Quality: Audit leaves rendering unchanged. Culling is opt-in; shader-stage hashes are only used when the tree cull switch is enabled. Shadow compute/ray paths remain audit-only.
+Cache: none; shader translation code and cache keys are unchanged.
+Measured: Rust syntax parsed with rustfmt. Runtime VODKA foliage classifications are applied by configuration; visual and performance validation remains pending.
+Applies-to: AMD Rust source selected by series.amd after amd/0001-tree-draw-audit-cull.patch.
+
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 6796532..88631ed 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -19,2 +19,3 @@ static TREE_DRAW_AUDIT: OnceLock<bool> = OnceLock::new();
+ static TREE_DRAW_CULL: OnceLock<bool> = OnceLock::new();
++static TREE_DRAW_CULL_SHADER_HASHES: OnceLock<HashSet<String>> = OnceLock::new();
+ 
+@@ -31,2 +32,3 @@ struct TreeDrawPolicy {
+     audit: bool,
++    cull: bool,
+     hashes: HashSet<String>,
+@@ -38,6 +40,8 @@ impl TreeDrawPolicy {
+         let hashes = parse_tree_draw_hashes(&std::env::var("LARP_NEO_TREE_DRAW_CULL_HASHES").unwrap_or_default());
+-        if cull && hashes.is_empty() {
++        let shader_hashes = parse_tree_draw_hashes(&std::env::var("LARP_NEO_TREE_DRAW_CULL_SHADER_HASHES").unwrap_or_default());
++        TREE_DRAW_CULL_SHADER_HASHES.set(shader_hashes.clone()).ok();
++        if cull && hashes.is_empty() && shader_hashes.is_empty() {
+             tracing::warn!("tree pipeline culling is on but LARP_NEO_TREE_DRAW_CULL_HASHES is empty; no draws will be skipped");
+         }
+-        Self { audit, hashes }
++        Self { audit, cull, hashes }
+     }
+@@ -48,2 +52,121 @@ fn tree_draw_policy() -> &'static TreeDrawPolicy {
+ }
++
++// Shadow pass audit is deliberately independent from the tree audit. It records
++// graphics, mesh, compute, and indirect dispatch calls only after LARP has a
++// usable host pipeline. The signature includes target context for graphics and
++// the exact command-list call kind; it identifies a call site, not a proven shadow.
++static SHADOW_PASS_AUDIT: OnceLock<bool> = OnceLock::new();
++static SHADOW_PASS_CULL: OnceLock<bool> = OnceLock::new();
++struct ShadowPassSample {
++    pipeline: String,
++    stages: String,
++    kind: &'static str,
++    context: String,
++    calls: u64,
++    extent: [u64; 3],
++    culled: u64,
++}
++struct ShadowPassPolicy {
++    audit: bool,
++    cull: bool,
++    hashes: HashSet<String>,
++}
++impl ShadowPassPolicy {
++    fn load() -> Self {
++        let audit = crate::neo::opt_in(&SHADOW_PASS_AUDIT, "LARP_NEO_SHADOW_PASS_AUDIT", "shadow pass audit");
++        let cull = crate::neo::opt_in(&SHADOW_PASS_CULL, "LARP_NEO_SHADOW_PASS_CULL", "shadow pass culling");
++        let hashes = parse_tree_draw_hashes(&std::env::var("LARP_NEO_SHADOW_PASS_CULL_HASHES").unwrap_or_default());
++        if cull && hashes.is_empty() {
++            tracing::warn!("shadow pass culling is on but LARP_NEO_SHADOW_PASS_CULL_HASHES is empty; no calls will be skipped");
++        }
++        Self { audit, cull, hashes }
++    }
++}
++fn shadow_pass_policy() -> &'static ShadowPassPolicy {
++    static POLICY: OnceLock<ShadowPassPolicy> = OnceLock::new();
++    POLICY.get_or_init(ShadowPassPolicy::load)
++}
++fn shadow_pass_signature(p: &HostPipeline, kind: &str, context: &str) -> String {
++    let mut hash = 0xcbf29ce484222325u64;
++    for byte in p.name.bytes()
++        .chain([0xff]).chain(p.state.bytes())
++        .chain([0xff]).chain(kind.bytes())
++        .chain([0xff]).chain(context.bytes())
++        .chain([u8::from(p.compute), u8::from(p.mesh)])
++    {
++        hash ^= u64::from(byte);
++        hash = hash.wrapping_mul(0x100000001b3);
++    }
++    format!("{hash:016x}")
++}
++thread_local! {
++    static SHADOW_PASS_SAMPLES: RefCell<(Instant, HashMap<String, ShadowPassSample>)> =
++        RefCell::new((Instant::now(), HashMap::new()));
++}
++fn shadow_pass_inspect(
++    p: &HostPipeline,
++    kind: &'static str,
++    targets: &[usize],
++    depth: usize,
++    extra: &str,
++    extent: [u32; 3],
++) -> bool {
++    let policy = shadow_pass_policy();
++    if !policy.audit && (!policy.cull || policy.hashes.is_empty()) { return false; }
++    let context = if p.compute {
++        format!("{extra};extent={}x{}x{}", extent[0], extent[1], extent[2])
++    } else {
++        let rtv = targets.iter().map(|&r| crate::resource::audit_description(r as This)
++            .unwrap_or_else(|| "unknown-target".to_owned())).collect::<Vec<_>>().join(",");
++        let dsv = crate::resource::audit_description(depth as This).unwrap_or_else(|| "none".to_owned());
++        format!("rtv=[{rtv}];dsv={dsv};{extra}")
++    };
++    let signature = shadow_pass_signature(p, kind, &context);
++    // Graphics signatures include stable target descriptors. Compute audit
++    // has no stable resource binding key yet, so it is observed but never culled.
++    let culled = policy.cull && !p.compute && policy.hashes.contains(&signature);
++    if policy.audit || culled {
++        let stages = p.stages.iter().map(|s| format!("{}:{}", s.shader.stage, s.shader.hash)).collect::<Vec<_>>().join(",");
++        SHADOW_PASS_SAMPLES.with(|cell| {
++            let mut state = cell.borrow_mut();
++            let (last, samples) = &mut *state;
++            let row = samples.entry(signature.clone()).or_insert_with(|| ShadowPassSample {
++                pipeline: p.name.clone(), stages, kind, context, calls: 0,
++                extent: extent.map(u64::from), culled: 0,
++            });
++            row.calls += 1;
++            row.extent = std::array::from_fn(|i| row.extent[i].max(u64::from(extent[i])));
++            row.culled += u64::from(culled);
++            if last.elapsed() >= Duration::from_secs(5) {
++                for (sig, sample) in samples.iter() {
++                    tracing::info!(signature=%sig, kind=sample.kind, calls=sample.calls,
++                        extent=?sample.extent, culled=sample.culled, stages=%sample.stages,
++                        pipeline=%sample.pipeline, context=%sample.context,
++                        "shadow pass candidate interval (classification requires resource/pass evidence)");
++                }
++                samples.clear();
++                *last = Instant::now();
++            }
++        });
++    }
++    culled
++}
++
++/// D3D12 DispatchRays is issued by the game's command list rather than through
++/// State::dispatch. Record coarse size classes for correlation; these rows do
++/// not identify a ray pipeline and cannot be culled by the pipeline hash list.
++pub(crate) fn shadow_ray_dispatch(width: u32, height: u32, depth: u32) {
++    if !shadow_pass_policy().audit { return; }
++    static LAST: OnceLock<std::sync::Mutex<(Instant, HashMap<[u32; 3], u64>)>> = OnceLock::new();
++    let state = LAST.get_or_init(|| std::sync::Mutex::new((Instant::now(), HashMap::new())));
++    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
++    *state.1.entry([width, height, depth]).or_default() += 1;
++    if state.0.elapsed() >= Duration::from_secs(5) {
++        for (size, calls) in state.1.drain() {
++            tracing::info!(width=size[0], height=size[1], depth=size[2], calls,
++                "shadow ray dispatch size candidate interval (pipeline/resource classification unavailable)");
++        }
++        state.0 = Instant::now();
++    }
++}
+ fn parse_tree_draw_hashes(value: &str) -> HashSet<String> {
+@@ -71,5 +194,10 @@ fn tree_draw_inspect(p: &HostPipeline, kind: &'static str, count: u32, instances
+     let policy = tree_draw_policy();
+-    if !policy.audit && policy.hashes.is_empty() { return false; }
++    if !policy.audit && (!policy.cull || policy.hashes.is_empty()) { return false; }
+     let signature = tree_signature(&p.name, &p.state, p.mesh);
+-    let culled = policy.hashes.contains(&signature);
++    let shader_culled = policy.cull && p.stages.iter().any(|stage| {
++        TREE_DRAW_CULL_SHADER_HASHES.get().is_some_and(|wanted| {
++            wanted.iter().any(|hash| stage.shader.hash.to_ascii_lowercase().starts_with(hash))
++        })
++    });
++    let culled = policy.cull && (policy.hashes.contains(&signature) || shader_culled);
+     if policy.audit || culled {
+@@ -4364,2 +4492,6 @@ impl State {
+         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
++        if shadow_pass_inspect(p, "dispatch", &[], 0, "direct-compute", [x, y, z]) {
++            DROPPED.fetch_add(1, Ordering::Relaxed);
++            return;
++        }
+         #[cfg(feature = "diagnostics")]
+@@ -5197,2 +5329,11 @@ impl State {
+         let ran = self.prepare_for(list, false, true)
++            && crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| {
++                if tree_draw_inspect(p, "mesh", x, 1)
++                    || shadow_pass_inspect(p, "mesh", &self.targets, self.depth, "direct", [x, 1, 1])
++                {
++                    false
++                } else {
++                    true
++                }
++            })
+             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
+@@ -6571,3 +6712,5 @@ impl State {
+             if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+-                if tree_draw_inspect(p, "draw", vertices, instances) {
++                if tree_draw_inspect(p, "draw", vertices, instances)
++                    || shadow_pass_inspect(p, "draw", &self.targets, self.depth, "direct", [vertices, instances, first])
++                {
+                     DROPPED.fetch_add(1, Ordering::Relaxed);
+@@ -6877,3 +7020,5 @@ impl State {
+             if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+-                if tree_draw_inspect(p, "indexed", indices, instances) {
++                if tree_draw_inspect(p, "indexed", indices, instances)
++                    || shadow_pass_inspect(p, "indexed", &self.targets, self.depth, "direct", [indices, instances, first])
++                {
+                     DROPPED.fetch_add(1, Ordering::Relaxed);
+@@ -7091,3 +7236,10 @@ impl State {
+         }
+-        if kind != DISPATCH && tree_draw_inspect(p, "indirect", stride, max) {
++        let shadow_kind = if kind == DISPATCH { "indirect-dispatch" } else { "indirect" };
++        if (kind != DISPATCH && tree_draw_inspect(p, "indirect", stride, max))
++            || shadow_pass_inspect(
++                p, shadow_kind, &self.targets, self.depth,
++                &format!("indirect;stride={stride};max={max};kind={kind}"),
++                [kind, max, stride],
++            )
++        {
+             DROPPED.fetch_add(1, Ordering::Relaxed);
+diff --git a/crates/larp-gpu/src/passes.rs b/crates/larp-gpu/src/passes.rs
+index ace9bc2..8391f5c 100644
+--- a/crates/larp-gpu/src/passes.rs
++++ b/crates/larp-gpu/src/passes.rs
+@@ -293,3 +293,10 @@ counted!(dispatch(this, a: u32, b: u32, c: u32) -> (), l0().Dispatch, {
+ });
+-counted!(dispatch_rays(this, desc: *const D3D12_DISPATCH_RAYS_DESC) -> (), l4().DispatchRays, { end(this, RAYS) });
++counted!(dispatch_rays(this, desc: *const D3D12_DISPATCH_RAYS_DESC) -> (), l4().DispatchRays, {
++    end(this, RAYS);
++    if !desc.is_null() {
++        // SAFETY: D3D12 dispatch descriptor supplied by the title for this call.
++        let desc = unsafe { &*desc };
++        crate::draw::shadow_ray_dispatch(desc.Width, desc.Height, desc.Depth);
++    }
++});
+ counted!(
+diff --git a/crates/larp-gpu/src/resource.rs b/crates/larp-gpu/src/resource.rs
+index 691b58c..4203e29 100644
+--- a/crates/larp-gpu/src/resource.rs
++++ b/crates/larp-gpu/src/resource.rs
+@@ -101,2 +101,12 @@ pub(crate) struct ResourceDesc {
+ impl ResourceDesc {
++    /// Stable dimensions/format for opt-in render-pass auditing; excludes the
++    /// resource address so signatures can be compared across process launches.
++    pub(crate) fn audit_key(&self) -> String {
++        format!(
++            "{}x{}x{}-fmt{}-mips{}-samples{}-flags{:x}",
++            self.width, self.height, self.depth_or_array_size, self.format,
++            self.mip_levels, self.sample_count, self.flags,
++        )
++    }
++
+     /// Diagnostics: width, height, depth or slices, levels and format.
+@@ -2147,2 +2157,10 @@ pub(crate) fn is_resource(this: This) -> bool {
+ 
++/// Stable render-target descriptor string for opt-in pass audit signatures.
++pub(crate) fn audit_description(this: This) -> Option<String> {
++    if this.is_null() || !is_resource(this) {
++        return None;
++    }
++    Some(resource(this).desc.audit_key())
++}
++
+ /// The host's description of the texture the title describes with `desc`:
